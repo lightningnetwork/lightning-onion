@@ -298,17 +298,28 @@ func sharedSecret(priv SingleKeyECDH, pub *btcec.PublicKey) (Hash256, error) {
 	return priv.ECDH(pub)
 }
 
-// onionEncrypt obfuscates the data with compliance with BOLT#4. As we use a
-// stream cipher, calling onionEncrypt on an already encrypted piece of data
-// will decrypt it.
-func onionEncrypt(sharedSecret *Hash256, data []byte) []byte {
-	p := make([]byte, len(data))
+// applyOnionLayer applies one layer of onion encryption to data. If dst has
+// enough capacity, the result is written into dst and no allocation is made.
+// ChaCha20 encryption and decryption are the same operation.
+func applyOnionLayer(sharedSecret *Hash256, data, dst []byte) ([]byte, error) {
+	if cap(dst) < len(data) {
+		dst = make([]byte, len(data))
+	}
+
+	dst = dst[:len(data)]
+
+	var nonce [8]byte
 
 	ammagKey := generateKey("ammag", sharedSecret)
-	streamBytes := generateCipherStream(ammagKey, uint(len(data)))
-	xor(p, data, streamBytes)
 
-	return p
+	stream, err := chacha20.NewCipher(nonce[:], ammagKey[:])
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrCipherCreation, err)
+	}
+
+	stream.XORKeyStream(dst, data)
+
+	return dst, nil
 }
 
 // minOnionErrorLength is the minimally expected length of the onion error
@@ -321,7 +332,7 @@ const minOnionErrorLength = 2 + 2 + 256 + sha256.Size
 // error have occurred. As a result, in order to decrypt the error we need get
 // all shared secret and apply decryption in the reverse order. A structure is
 // returned that contains the decrypted error message and information on the
-// sender.
+// sender. The input slice is left unmodified.
 func (o *OnionErrorDecrypter) DecryptError(encryptedData []byte) (
 	*DecryptedError, error) {
 
@@ -341,55 +352,60 @@ func (o *OnionErrorDecrypter) DecryptError(encryptedData []byte) (
 			err)
 	}
 
-	var (
-		sender      int
-		msg         []byte
-		dummySecret Hash256
-	)
-	copy(dummySecret[:], bytes.Repeat([]byte{1}, 32))
+	dummySecret := Hash256{
+		1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+		1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+	}
 
-	// We'll iterate a constant amount of hops to ensure that we don't give
-	// away an timing information pertaining to the position in the route
-	// that the error emanated from.
+	// Decryption runs over a private copy of the input, so the
+	// caller's slice is never modified. The same buffer is reused for
+	// every layer: the previous implementation allocated a fresh
+	// output and cipher stream for every hop.
+	decryptedData := bytes.Clone(encryptedData)
+
+	var (
+		sender int
+		msg    []byte
+	)
+
+	// We iterate a constant number of hops and perform the same
+	// decryption and authentication work on each one, so the runtime
+	// does not depend on the position in the route that the failure
+	// emanated from.
 	for i := 0; i < NumMaxHops; i++ {
 		var sharedSecret Hash256
-
-		// If we've already found the sender, then we'll use our dummy
-		// secret to continue decryption attempts to fill out the rest
-		// of the loop. Otherwise, we'll use the next shared secret in
-		// line.
-		if sender != 0 || i > len(sharedSecrets)-1 {
-			sharedSecret = dummySecret
-		} else {
+		if i < len(sharedSecrets) && sender == 0 {
 			sharedSecret = sharedSecrets[i]
+		} else {
+			sharedSecret = dummySecret
 		}
 
-		// With the shared secret, we'll now strip off a layer of
-		// encryption from the encrypted error payload.
-		encryptedData = onionEncrypt(&sharedSecret, encryptedData)
+		decryptedData, err = applyOnionLayer(
+			&sharedSecret, decryptedData, decryptedData,
+		)
+		if err != nil {
+			return nil, err
+		}
 
-		// Next, we'll need to separate the data, from the MAC itself
-		// so we can reconstruct and verify it.
-		expectedMac := encryptedData[:sha256.Size]
-		data := encryptedData[sha256.Size:]
+		// Reconstruct the MAC over the remaining data to check whether
+		// this hop produced the failure. A match attributes the sender
+		// only while iterating the actual route; later iterations keep
+		// computing MACs over dummy data, so the work per iteration is
+		// constant.
+		expectedMac := decryptedData[:sha256.Size]
+		data := decryptedData[sha256.Size:]
 
-		// With the data split, we'll now re-generate the MAC using its
-		// specified key.
 		umKey := generateKey("um", &sharedSecret)
 		h := hmac.New(sha256.New, umKey[:])
 		h.Write(data)
+		macMatches := hmac.Equal(h.Sum(nil), expectedMac)
 
-		// If the MAC matches up, then we've found the sender of the
-		// error and have also obtained the fully decrypted message.
-		realMac := h.Sum(nil)
-		if hmac.Equal(realMac, expectedMac) && sender == 0 {
+		if macMatches && sender == 0 && i < len(sharedSecrets) {
 			sender = i + 1
-			msg = data
+			msg = bytes.Clone(data)
 		}
 	}
 
-	// If the sender index is still zero, then we haven't found the sender,
-	// meaning we've failed to decrypt.
 	if sender == 0 {
 		return nil, errors.New("unable to retrieve onion failure")
 	}
@@ -412,14 +428,22 @@ func (o *OnionErrorDecrypter) DecryptError(encryptedData []byte) (
 // The reason for using onion obfuscation is to not give
 // away to the nodes in the payment path the information about the exact
 // failure and its origin.
-func (o *OnionErrorEncrypter) EncryptError(initial bool, data []byte) []byte {
+//
+// EncryptError returns an error only if the underlying stream cipher
+// rejects its parameters, which cannot happen with the fixed key length and
+// zero nonce used here.
+func (o *OnionErrorEncrypter) EncryptError(initial bool,
+	data []byte) ([]byte, error) {
+
 	if initial {
 		umKey := generateKey("um", &o.sharedSecret)
+
 		hash := hmac.New(sha256.New, umKey[:])
 		hash.Write(data)
+
 		h := hash.Sum(nil)
 		data = append(h, data...)
 	}
 
-	return onionEncrypt(&o.sharedSecret, data)
+	return applyOnionLayer(&o.sharedSecret, data, nil)
 }

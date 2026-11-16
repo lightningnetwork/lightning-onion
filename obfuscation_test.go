@@ -41,7 +41,10 @@ func TestOnionFailure(t *testing.T) {
 
 	// Emulate the situation when last hop creates the onion failure
 	// message and send it back.
-	obfuscatedData := obfuscator.EncryptError(true, failureData)
+	obfuscatedData, err := obfuscator.EncryptError(true, failureData)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// Emulate that failure message is backward obfuscated on every hop.
 	for i := len(errorPath) - 2; i >= 0; i-- {
@@ -50,7 +53,13 @@ func TestOnionFailure(t *testing.T) {
 		obfuscator = &OnionErrorEncrypter{
 			sharedSecret: sharedSecrets[i],
 		}
-		obfuscatedData = obfuscator.EncryptError(false, obfuscatedData)
+
+		obfuscatedData, err = obfuscator.EncryptError(
+			false, obfuscatedData,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	// Emulate creation of the deobfuscator on the receiving onion error side.
@@ -82,6 +91,312 @@ func TestOnionFailure(t *testing.T) {
 	if !bytes.Equal(decryptedError.Message, failureData) {
 		t.Fatalf("data not equals, expected: \"%v\", real: \"%v\"",
 			string(failureData), string(decryptedError.Message))
+	}
+}
+
+// FuzzOnionFailureSenderBounds checks sender attribution across real route
+// lengths for both authentic failures and failures constructed to
+// authenticate under the fixed padding key. It also verifies that the
+// input slice is left unmodified.
+func FuzzOnionFailureSenderBounds(f *testing.F) {
+	f.Add(byte(0), byte(0), byte(0), []byte("failure"))
+	f.Add(byte(4), byte(2), byte(1), []byte("forwarded failure"))
+	f.Add(byte(NumMaxHops-1), byte(NumMaxHops-1), byte(0),
+		[]byte("last hop"))
+	f.Add(byte(0), byte(0), byte(1), []byte("padding match"))
+
+	f.Fuzz(func(t *testing.T, routeByte, hopByte, mode byte, input []byte) {
+		routeLength := int(routeByte)%NumMaxHops + 1
+
+		failureHop := int(hopByte)%routeLength + 1
+		paymentPath, sessionKey, secrets := fuzzRoute(t, routeLength)
+
+		message := make([]byte, minOnionErrorLength-sha256.Size)
+
+		copy(message, input)
+
+		if mode%2 == 0 {
+			fuzzAuthenticFailure(
+				t, paymentPath, sessionKey, secrets,
+				failureHop, message,
+			)
+
+			return
+		}
+
+		fuzzPaddingKeyFailure(
+			t, paymentPath, sessionKey, secrets, message,
+		)
+	})
+}
+
+// fuzzRoute builds a deterministic route of the given length and returns its
+// payment path, session key, and shared secrets.
+func fuzzRoute(t *testing.T,
+	routeLength int) ([]*btcec.PublicKey, *btcec.PrivateKey, []Hash256) {
+
+	t.Helper()
+
+	paymentPath := make([]*btcec.PublicKey, routeLength)
+	for i := range paymentPath {
+		var keyBytes [32]byte
+
+		keyBytes[31] = byte(i + 1)
+		key, _ := btcec.PrivKeyFromBytes(keyBytes[:])
+		paymentPath[i] = key.PubKey()
+	}
+
+	var sessionBytes [32]byte
+
+	sessionBytes[31] = 42
+	sessionKey, _ := btcec.PrivKeyFromBytes(sessionBytes[:])
+
+	secrets, _, err := generateSharedSecrets(
+		paymentPath, sessionKey,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return paymentPath, sessionKey, secrets
+}
+
+// fuzzAuthenticFailure constructs a valid failure at failureHop, relays it
+// back through every earlier hop, and verifies the decoded sender and
+// message.
+func fuzzAuthenticFailure(t *testing.T,
+	paymentPath []*btcec.PublicKey, sessionKey *btcec.PrivateKey,
+	secrets []Hash256, failureHop int, message []byte) {
+
+	t.Helper()
+
+	failure, err := (&OnionErrorEncrypter{
+		sharedSecret: secrets[failureHop-1],
+	}).EncryptError(true, message)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for i := failureHop - 2; i >= 0; i-- {
+		failure, err = (&OnionErrorEncrypter{
+			sharedSecret: secrets[i],
+		}).EncryptError(false, failure)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	verifyAuthenticFailure(
+		t, paymentPath, sessionKey, failure,
+		failureHop, message,
+	)
+}
+
+// fuzzPaddingKeyFailure constructs a failure encrypted under the fixed
+// padding key with a single real-hop layer outside, then verifies that the
+// decoder neither panics nor attributes a sender outside the route.
+func fuzzPaddingKeyFailure(t *testing.T,
+	paymentPath []*btcec.PublicKey, sessionKey *btcec.PrivateKey,
+	secrets []Hash256, message []byte) {
+
+	t.Helper()
+
+	failure, err := (&OnionErrorEncrypter{
+		sharedSecret: dummyFuzzSecret,
+	}).EncryptError(true, message)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for range NumMaxHops {
+		failure, err = (&OnionErrorEncrypter{
+			sharedSecret: dummyFuzzSecret,
+		}).EncryptError(false, failure)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	failure, err = (&OnionErrorEncrypter{
+		sharedSecret: secrets[0],
+	}).EncryptError(false, failure)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	original := bytes.Clone(failure)
+	decrypter := NewOnionErrorDecrypter(&Circuit{
+		SessionKey:  sessionKey,
+		PaymentPath: paymentPath,
+	})
+
+	decoded, err := decrypter.DecryptError(failure)
+	if !bytes.Equal(failure, original) {
+		t.Fatal("DecryptError modified its input")
+	}
+
+	if err != nil {
+		// No hop authenticated the failure, which is acceptable.
+		return
+	}
+
+	if decoded.SenderIdx > len(paymentPath) {
+		t.Fatalf("sender index %d out of range [1, %d]",
+			decoded.SenderIdx, len(paymentPath))
+	}
+}
+
+// dummyFuzzSecret is the fixed all-ones secret the decoder uses for
+// its padding iterations, mirrored here to construct failures that
+// authenticate under padding keys.
+var dummyFuzzSecret = Hash256{
+	1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+	1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+}
+
+// verifyAuthenticFailure asserts that a real-hop failure decodes to the
+// expected sender and message.
+func verifyAuthenticFailure(t *testing.T,
+	paymentPath []*btcec.PublicKey, sessionKey *btcec.PrivateKey,
+	failure []byte, failureHop int, message []byte) {
+
+	t.Helper()
+
+	original := bytes.Clone(failure)
+	decrypter := NewOnionErrorDecrypter(&Circuit{
+		SessionKey:  sessionKey,
+		PaymentPath: paymentPath,
+	})
+
+	decoded, err := decrypter.DecryptError(failure)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !bytes.Equal(failure, original) {
+		t.Fatal("DecryptError modified its input")
+	}
+
+	senderKey := decoded.Sender.SerializeCompressed()
+	expectedKey := paymentPath[failureHop-1].SerializeCompressed()
+
+	if decoded.SenderIdx != failureHop ||
+		decoded.SenderIdx > len(paymentPath) ||
+		!bytes.Equal(decoded.Message, message) ||
+		!bytes.Equal(senderKey, expectedKey) {
+
+		t.Fatal("failure sender attribution changed")
+	}
+}
+
+// TestOnionFailureRejectsUnmatchedFailure verifies that DecryptError returns
+// a clean error when no hop in the route authenticates the failure. An
+// unmatched failure exercises every route hop and every padding iteration,
+// so this also checks that the decoder only attributes a sender from real
+// route hops.
+func TestOnionFailureRejectsUnmatchedFailure(t *testing.T) {
+	t.Parallel()
+
+	paymentPath := make([]*btcec.PublicKey, 5)
+	for i := range paymentPath {
+		var keyBytes [32]byte
+
+		keyBytes[31] = byte(i + 1)
+		key, _ := btcec.PrivKeyFromBytes(keyBytes[:])
+		paymentPath[i] = key.PubKey()
+	}
+
+	sessionBytes := bytes.Repeat([]byte{'A'}, 32)
+
+	sessionKey, _ := btcec.PrivKeyFromBytes(sessionBytes)
+
+	decrypter := NewOnionErrorDecrypter(&Circuit{
+		SessionKey:  sessionKey,
+		PaymentPath: paymentPath,
+	})
+
+	failure := bytes.Repeat([]byte{0xff}, minOnionErrorLength)
+
+	decrypted, err := decrypter.DecryptError(failure)
+	if err == nil || decrypted != nil {
+		t.Fatalf("expected unmatched failure to be "+
+			"rejected, got %+v, %v", decrypted, err)
+	}
+}
+
+// TestOnionFailurePaddingMatch verifies that a failure whose MAC matches
+// during a padding iteration does not attribute an out-of-range sender. On
+// the unpatched decoder the padding match panics with an index out of range;
+// the optimized decoder returns a clean error instead.
+func TestOnionFailurePaddingMatch(t *testing.T) {
+	t.Parallel()
+
+	paymentPath := make([]*btcec.PublicKey, 1)
+	key, _ := btcec.PrivKeyFromBytes(bytes.Repeat([]byte{1}, 32))
+	paymentPath[0] = key.PubKey()
+
+	sessionKey, _ := btcec.PrivKeyFromBytes(bytes.Repeat([]byte{'A'}, 32))
+
+	decrypter := NewOnionErrorDecrypter(&Circuit{
+		SessionKey:  sessionKey,
+		PaymentPath: paymentPath,
+	})
+
+	sharedSecrets, _, err := generateSharedSecrets(paymentPath, sessionKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The padding iterations decrypt with the fixed dummy secret of all
+	// one bytes. Encrypting the payload with that same dummy key means a
+	// padding round will unwrap to a payload whose MAC verifies under
+	// the dummy key.
+	dummySecret := Hash256{}
+	for i := range dummySecret {
+		dummySecret[i] = 1
+	}
+
+	payload := bytes.Repeat([]byte{0xAA}, minOnionErrorLength-sha256.Size)
+
+	dummyEncrypter := &OnionErrorEncrypter{sharedSecret: dummySecret}
+
+	failure, err := dummyEncrypter.EncryptError(true, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Apply NumMaxHops rounds of dummy-key encryption so the padding
+	// iterations during decryption unwrap a dummy-key MAC match.
+	for range NumMaxHops {
+		failure, err = dummyEncrypter.EncryptError(false, failure)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Re-encrypt the outermost layer with the real shared secret so the
+	// first iteration consumes the real hop layer and moves on.
+	realEncrypter := &OnionErrorEncrypter{
+		sharedSecret: sharedSecrets[0],
+	}
+
+	failure, err = realEncrypter.EncryptError(false, failure)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The patched decoder must not panic, and must not attribute a sender
+	// outside the real route.
+	decrypted, err := decrypter.DecryptError(failure)
+	if err != nil {
+		// No hop authenticated the failure, which is the expected
+		// outcome for a payload encrypted under padding keys.
+		return
+	}
+
+	if decrypted.SenderIdx > len(paymentPath) {
+		t.Fatalf("sender index %d exceeds route length %d",
+			decrypted.SenderIdx, len(paymentPath))
 	}
 }
 
@@ -236,11 +551,21 @@ func TestOnionFailureSpecVector(t *testing.T) {
 		if i == 0 {
 			// Emulate the situation when last hop creates the onion failure
 			// message and send it back.
-			obfuscatedData = obfuscator.EncryptError(true, failureData)
+			obfuscatedData, err = obfuscator.EncryptError(
+				true, failureData,
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
 		} else {
 			// Emulate the situation when forward node obfuscates
 			// the onion failure.
-			obfuscatedData = obfuscator.EncryptError(false, obfuscatedData)
+			obfuscatedData, err = obfuscator.EncryptError(
+				false, obfuscatedData,
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
 		}
 
 		// Decode the obfuscated data and check that it matches the
