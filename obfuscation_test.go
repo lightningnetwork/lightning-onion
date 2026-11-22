@@ -41,10 +41,7 @@ func TestOnionFailure(t *testing.T) {
 
 	// Emulate the situation when last hop creates the onion failure
 	// message and send it back.
-	obfuscatedData, err := obfuscator.EncryptError(true, failureData)
-	if err != nil {
-		t.Fatal(err)
-	}
+	obfuscatedData := obfuscator.EncryptError(true, failureData)
 
 	// Emulate that failure message is backward obfuscated on every hop.
 	for i := len(errorPath) - 2; i >= 0; i-- {
@@ -54,12 +51,9 @@ func TestOnionFailure(t *testing.T) {
 			sharedSecret: sharedSecrets[i],
 		}
 
-		obfuscatedData, err = obfuscator.EncryptError(
+		obfuscatedData = obfuscator.EncryptError(
 			false, obfuscatedData,
 		)
-		if err != nil {
-			t.Fatal(err)
-		}
 	}
 
 	// Emulate creation of the deobfuscator on the receiving onion error side.
@@ -170,20 +164,14 @@ func fuzzAuthenticFailure(t *testing.T,
 
 	t.Helper()
 
-	failure, err := (&OnionErrorEncrypter{
+	failure := (&OnionErrorEncrypter{
 		sharedSecret: secrets[failureHop-1],
 	}).EncryptError(true, message)
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	for i := failureHop - 2; i >= 0; i-- {
-		failure, err = (&OnionErrorEncrypter{
+		failure = (&OnionErrorEncrypter{
 			sharedSecret: secrets[i],
 		}).EncryptError(false, failure)
-		if err != nil {
-			t.Fatal(err)
-		}
 	}
 
 	verifyAuthenticFailure(
@@ -201,28 +189,19 @@ func fuzzPaddingKeyFailure(t *testing.T,
 
 	t.Helper()
 
-	failure, err := (&OnionErrorEncrypter{
+	failure := (&OnionErrorEncrypter{
 		sharedSecret: dummyFuzzSecret,
 	}).EncryptError(true, message)
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	for range NumMaxHops {
-		failure, err = (&OnionErrorEncrypter{
+		failure = (&OnionErrorEncrypter{
 			sharedSecret: dummyFuzzSecret,
 		}).EncryptError(false, failure)
-		if err != nil {
-			t.Fatal(err)
-		}
 	}
 
-	failure, err = (&OnionErrorEncrypter{
+	failure = (&OnionErrorEncrypter{
 		sharedSecret: secrets[0],
 	}).EncryptError(false, failure)
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	original := bytes.Clone(failure)
 	decrypter := NewOnionErrorDecrypter(&Circuit{
@@ -360,18 +339,12 @@ func TestOnionFailurePaddingMatch(t *testing.T) {
 
 	dummyEncrypter := &OnionErrorEncrypter{sharedSecret: dummySecret}
 
-	failure, err := dummyEncrypter.EncryptError(true, payload)
-	if err != nil {
-		t.Fatal(err)
-	}
+	failure := dummyEncrypter.EncryptError(true, payload)
 
 	// Apply NumMaxHops rounds of dummy-key encryption so the padding
 	// iterations during decryption unwrap a dummy-key MAC match.
 	for range NumMaxHops {
-		failure, err = dummyEncrypter.EncryptError(false, failure)
-		if err != nil {
-			t.Fatal(err)
-		}
+		failure = dummyEncrypter.EncryptError(false, failure)
 	}
 
 	// Re-encrypt the outermost layer with the real shared secret so the
@@ -380,10 +353,7 @@ func TestOnionFailurePaddingMatch(t *testing.T) {
 		sharedSecret: sharedSecrets[0],
 	}
 
-	failure, err = realEncrypter.EncryptError(false, failure)
-	if err != nil {
-		t.Fatal(err)
-	}
+	failure = realEncrypter.EncryptError(false, failure)
 
 	// The patched decoder must not panic, and must not attribute a sender
 	// outside the real route.
@@ -551,21 +521,15 @@ func TestOnionFailureSpecVector(t *testing.T) {
 		if i == 0 {
 			// Emulate the situation when last hop creates the onion failure
 			// message and send it back.
-			obfuscatedData, err = obfuscator.EncryptError(
+			obfuscatedData = obfuscator.EncryptError(
 				true, failureData,
 			)
-			if err != nil {
-				t.Fatal(err)
-			}
 		} else {
 			// Emulate the situation when forward node obfuscates
 			// the onion failure.
-			obfuscatedData, err = obfuscator.EncryptError(
+			obfuscatedData = obfuscator.EncryptError(
 				false, obfuscatedData,
 			)
-			if err != nil {
-				t.Fatal(err)
-			}
 		}
 
 		// Decode the obfuscated data and check that it matches the

@@ -35,20 +35,14 @@ func benchRoute(numHops, failureHop int) (*Circuit, []byte) {
 
 	message := bytes.Repeat([]byte{'A'}, minOnionErrorLength-sha256.Size)
 
-	failure, err := (&OnionErrorEncrypter{
+	failure := (&OnionErrorEncrypter{
 		sharedSecret: sharedSecrets[failureHop-1],
 	}).EncryptError(true, message)
-	if err != nil {
-		panic(err)
-	}
 
 	for i := failureHop - 2; i >= 0; i-- {
-		failure, err = (&OnionErrorEncrypter{
+		failure = (&OnionErrorEncrypter{
 			sharedSecret: sharedSecrets[i],
 		}).EncryptError(false, failure)
-		if err != nil {
-			panic(err)
-		}
 	}
 
 	return &Circuit{
@@ -119,9 +113,6 @@ func BenchmarkOnionFailureEncrypt(b *testing.B) {
 	b.ResetTimer()
 
 	for b.Loop() {
-		_, err := encrypter.EncryptError(false, message)
-		if err != nil {
-			b.Fatal(err)
-		}
+		encrypter.EncryptError(false, message)
 	}
 }

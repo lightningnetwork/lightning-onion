@@ -298,6 +298,18 @@ func sharedSecret(priv SingleKeyECDH, pub *btcec.PublicKey) (Hash256, error) {
 	return priv.ECDH(pub)
 }
 
+// onionEncrypt obfuscates the data in compliance with BOLT 4. Since this is a
+// stream cipher, applying it to encrypted data decrypts that data.
+func onionEncrypt(sharedSecret *Hash256, data []byte) []byte {
+	p := make([]byte, len(data))
+
+	ammagKey := generateKey("ammag", sharedSecret)
+	streamBytes := generateCipherStream(ammagKey, uint(len(data)))
+	xor(p, data, streamBytes)
+
+	return p
+}
+
 // applyOnionLayer applies one layer of onion encryption to data. If dst has
 // enough capacity, the result is written into dst and no allocation is made.
 // ChaCha20 encryption and decryption are the same operation.
@@ -428,12 +440,7 @@ func (o *OnionErrorDecrypter) DecryptError(encryptedData []byte) (
 // The reason for using onion obfuscation is to not give
 // away to the nodes in the payment path the information about the exact
 // failure and its origin.
-//
-// EncryptError returns an error only if the underlying stream cipher
-// rejects its parameters, which cannot happen with the fixed key length and
-// zero nonce used here.
-func (o *OnionErrorEncrypter) EncryptError(initial bool,
-	data []byte) ([]byte, error) {
+func (o *OnionErrorEncrypter) EncryptError(initial bool, data []byte) []byte {
 
 	if initial {
 		umKey := generateKey("um", &o.sharedSecret)
@@ -445,5 +452,5 @@ func (o *OnionErrorEncrypter) EncryptError(initial bool,
 		data = append(h, data...)
 	}
 
-	return applyOnionLayer(&o.sharedSecret, data, nil)
+	return onionEncrypt(&o.sharedSecret, data)
 }
