@@ -310,8 +310,8 @@ func onionEncrypt(sharedSecret *Hash256, data []byte) []byte {
 	return p
 }
 
-// applyOnionLayer applies one layer of onion encryption to data. If dst has
-// enough capacity, the result is written into dst and no allocation is made.
+// applyOnionLayer applies one layer of onion encryption to data. It reuses
+// dst as the output buffer when dst has enough capacity.
 // ChaCha20 encryption and decryption are the same operation.
 func applyOnionLayer(sharedSecret *Hash256, data, dst []byte) ([]byte, error) {
 	if cap(dst) < len(data) {
@@ -380,10 +380,9 @@ func (o *OnionErrorDecrypter) DecryptError(encryptedData []byte) (
 		msg    []byte
 	)
 
-	// We iterate a constant number of hops and perform the same
-	// decryption and authentication work on each one, so the runtime
-	// does not depend on the position in the route that the failure
-	// emanated from.
+	// Process NumMaxHops layers regardless of the sender's position.
+	// Each iteration decrypts one layer and checks its MAC, using the
+	// dummy secret after finding the sender or exhausting the route.
 	for i := 0; i < NumMaxHops; i++ {
 		var sharedSecret Hash256
 		if i < len(sharedSecrets) && sender == 0 {
