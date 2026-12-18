@@ -33,6 +33,11 @@ var (
 	// shared secret for a hop.
 	ErrSharedSecretDerivation = errors.New("error generating shared secret")
 
+	// ErrCipherCreation is returned when the underlying stream cipher
+	// rejects its parameters during onion error processing. With the
+	// fixed key length and zero nonce used, this error is unreachable.
+	ErrCipherCreation = errors.New("unable to create cipher")
+
 	// ErrMissingHMAC is returned when the onion packet is too small to
 	// contain a valid HMAC.
 	ErrMissingHMAC = errors.New("onion packet is too small, missing HMAC")
