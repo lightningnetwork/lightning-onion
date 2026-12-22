@@ -59,25 +59,25 @@ type Circuit struct {
 // Decode initializes the circuit from the byte stream.
 func (c *Circuit) Decode(r io.Reader) error {
 	var keyLength [1]byte
-	if _, err := r.Read(keyLength[:]); err != nil {
+	if _, err := io.ReadFull(r, keyLength[:]); err != nil {
 		return err
 	}
 
 	sessionKeyData := make([]byte, uint8(keyLength[0]))
-	if _, err := r.Read(sessionKeyData[:]); err != nil {
+	if _, err := io.ReadFull(r, sessionKeyData[:]); err != nil {
 		return err
 	}
 
 	c.SessionKey, _ = btcec.PrivKeyFromBytes(sessionKeyData)
 	var pathLength [1]byte
-	if _, err := r.Read(pathLength[:]); err != nil {
+	if _, err := io.ReadFull(r, pathLength[:]); err != nil {
 		return err
 	}
 	c.PaymentPath = make([]*btcec.PublicKey, uint8(pathLength[0]))
 
 	for i := 0; i < len(c.PaymentPath); i++ {
 		var pubKeyData [btcec.PubKeyBytesLenCompressed]byte
-		if _, err := r.Read(pubKeyData[:]); err != nil {
+		if _, err := io.ReadFull(r, pubKeyData[:]); err != nil {
 			return err
 		}
 
